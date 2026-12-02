@@ -112,6 +112,28 @@ h.run(function()
 	h.write(h.directory .. "/ignored.tex", { "\\newcommand{\\ignoredmacro}{ignored}" })
 	plugin.setup({ debounce = 5, scan_interval = 1 })
 
+	test("environment indentation follows the expanding buffer's shiftwidth", function()
+		local equation = assert(find_snippet("tex", "equation"))
+		local base = string.rep(" ", 14)
+		for _, width in ipairs({ 4, 2, 0 }) do
+			local buf = vim.api.nvim_create_buf(false, true)
+			vim.api.nvim_set_current_buf(buf)
+			vim.bo[buf].expandtab = true
+			vim.bo[buf].shiftwidth = width
+			vim.bo[buf].tabstop = 8
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, { base })
+			luasnip.snip_expand(equation, { pos = { 0, #base } })
+			local indent = base .. string.rep(" ", width == 0 and 8 or width)
+			equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
+				base .. "\\begin{equation}", indent, base .. "\\end{equation}",
+			})
+			local field = luasnip.session.current_nodes[buf]
+			equal(field.pos, 1)
+			equal(field.mark:pos_begin_raw(), { 1, #indent })
+			luasnip.unlink_current()
+		end
+	end)
+
 	test("recursive includes, comments, cycles and one asynchronous stat per path", function()
 		h.reload(main, true)
 		equal(definitions(), {

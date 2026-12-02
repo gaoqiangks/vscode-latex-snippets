@@ -6,6 +6,7 @@ local insert_node = luasnip.insert_node
 local text_node = luasnip.text_node
 local snippet_proxy = require("luasnip.nodes.snippetProxy")
 local snippet_source = luasnip.snippet_source
+local events = require("luasnip.util.events")
 
 M.packages = {}
 M.base_snippets = {}
@@ -236,12 +237,39 @@ local function read_snippet_data(path)
 	return data
 end
 
+local relative_indent_opts = {
+	callbacks = {
+		[-1] = {
+			[events.pre_expand] = function()
+				return { env_override = { VLS_INDENT = string.rep(" ", vim.fn.shiftwidth()) } }
+			end,
+		},
+	},
+}
+
+local function environment_body(body)
+	if type(body) ~= "string" or not body:find("\n\t", 1, true) then
+		return body
+	end
+	local env = body:match("^\\begin(%b{})")
+	local closing = env and body:find("\n\\end" .. env, 1, true)
+	if not closing then
+		return body
+	end
+	-- Keep inline tabs and anything following the environment literal.
+	local contents = body:sub(1, closing - 1):gsub("\n(\t+)", function(tabs)
+		return "\n" .. string.rep("${VLS_INDENT}", #tabs)
+	end)
+	return contents .. body:sub(closing), relative_indent_opts
+end
+
 local function parse_snippet_data(data, path)
 	local snippets = {}
 	for name, parts in pairs(data) do
 		if type(parts) == "table" and parts.prefix and parts.body then
 			local prefixes = type(parts.prefix) == "table" and parts.prefix or { parts.prefix }
 			local body = type(parts.body) == "table" and table.concat(parts.body, "\n") or parts.body
+			local expansion_body, opts = environment_body(body)
 			local config = parts.luasnip or {}
 			for _, prefix in ipairs(prefixes) do
 				if type(prefix) == "string" and type(body) == "string" then
@@ -252,10 +280,11 @@ local function parse_snippet_data(data, path)
 						wordTrig = config.wordTrig,
 						priority = config.priority,
 						snippetType = config.autotrigger and "autosnippet" or "snippet",
-					}, body)
+					}, expansion_body, opts)
 					if not parsed_ok then
 						return nil, ("snippet %s could not be parsed: %s"):format(name, snippet)
 					end
+					snippet.docstring = body
 					snippet._source = snippet_source.from_location(path)
 					snippets[#snippets + 1] = snippet
 				end
