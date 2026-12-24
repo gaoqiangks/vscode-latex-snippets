@@ -112,6 +112,20 @@ h.run(function()
 	h.write(h.directory .. "/ignored.tex", { "\\newcommand{\\ignoredmacro}{ignored}" })
 	plugin.setup({ debounce = 5, scan_interval = 1 })
 
+	test("matching and reading documentation do not initialize expansion options", function()
+		local tex = assert(find_snippet("tex", "equation"))
+		local plain = assert(find_snippet("plaintex", "equation"))
+		assert(tex.id ~= plain.id)
+		for _, entry in ipairs({ tex, plain }) do
+			assert(entry:matches("equation") and not entry:matches("notequation"))
+			equal(entry.priority, 13000)
+			equal(entry:get_docstring(), "\\begin{equation}\n\t$1\n\\end{equation}")
+			equal(luasnip.snippet_source.get(entry).file, plugin.snippets_dir .. "/environments.json")
+		end
+		equal(rawget(tex, "child_ext_opts"), nil)
+		equal(rawget(tex, "_snippet"), nil)
+	end)
+
 	test("environment indentation follows the expanding buffer's shiftwidth", function()
 		local equation = assert(find_snippet("tex", "equation"))
 		local base = string.rep(" ", 14)
@@ -125,13 +139,94 @@ h.run(function()
 			luasnip.snip_expand(equation, { pos = { 0, #base } })
 			local indent = base .. string.rep(" ", width == 0 and 8 or width)
 			equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), {
-				base .. "\\begin{equation}", indent, base .. "\\end{equation}",
+				base .. "\\begin{equation}",
+				indent,
+				base .. "\\end{equation}",
 			})
 			local field = luasnip.session.current_nodes[buf]
 			equal(field.pos, 1)
 			equal(field.mark:pos_begin_raw(), { 1, #indent })
 			luasnip.unlink_current()
 		end
+	end)
+
+	test("missing package files do not invalidate completion caches", function()
+		local missing = h.project("missing", {}, { vlsmissing = true })
+		local refreshes = 0
+		local id = vim.api.nvim_create_autocmd("User", {
+			pattern = "LuasnipSnippetsAdded",
+			callback = function()
+				refreshes = refreshes + 1
+			end,
+		})
+		h.reload(missing, true)
+		refreshes = 0
+		plugin.reload_snippets(missing)
+		vim.api.nvim_del_autocmd(id)
+		equal(refreshes, 0)
+	end)
+
+	test("prose and include-only files skip Tree-sitter without losing declaration variants", function()
+		local root = h.project("includes", {
+			"\\subfile{prose}",
+			"\\subimport{sections/}{operator}",
+			"\\subinputfrom{sections/}{robust}",
+			"\\subincludefrom{sections/}{renew}",
+		})
+		h.write(h.directory .. "/prose.tex", { "\\subsection{Text} and $a \\subset b$." })
+		h.write(h.directory .. "/sections/operator.tex", { "\\DeclareMathOperator{\\rankmacro}{rank}" })
+		h.write(h.directory .. "/sections/robust.tex", { "\\DeclareRobustCommand{\\robustmacro}{robust}" })
+		h.write(h.directory .. "/sections/renew.tex", { "\\renewcommand*{\\renewmacro}[1]{#1}" })
+		local original_parser = vim.treesitter.get_string_parser
+		local parses = 0
+		vim.treesitter.get_string_parser = function(...)
+			parses = parses + 1
+			return original_parser(...)
+		end
+		h.reload(root, true)
+		vim.treesitter.get_string_parser = original_parser
+		equal(parses, 3)
+		equal(definitions(), {
+			["\\rankmacro"] = { 0, "{rank}" },
+			["\\robustmacro"] = { 0, "{robust}" },
+			["\\renewmacro"] = { 1, "{#1}" },
+		})
+	end)
+
+	test("out-of-order metadata results preserve the first definition across batches", function()
+		local lines = {}
+		for i = 1, 35 do
+			lines[i] = "\\input{batch" .. i .. "}"
+			h.write(h.directory .. "/batch" .. i .. ".tex", { "\\newcommand{\\batchmacro}{" .. i .. "}" })
+		end
+		lines[#lines + 1] = lines[1]
+		local root = h.project("batch", lines)
+		local first = h.directory .. "/batch1.tex"
+		local traced_stat, resume = uv.fs_stat, nil
+		uv.fs_stat = function(path, callback)
+			if path ~= first then
+				return traced_stat(path, callback)
+			end
+			return traced_stat(path, function(err, stat)
+				resume = function()
+					callback(err, stat)
+				end
+			end)
+		end
+		local events = h.events
+		plugin.reload_snippets(root, true)
+		assert(vim.wait(1000, function()
+			return resume ~= nil and stats[h.directory .. "/batch2.tex"] ~= nil
+		end, 1))
+		equal(stats[h.directory .. "/batch35.tex"], nil, "Concurrency must be bounded")
+		uv.fs_stat = traced_stat
+		resume()
+		assert(vim.wait(5000, function()
+			return h.events > events
+		end, 1))
+		equal(definitions()["\\batchmacro"], { 0, "{1}" })
+		equal(stats[first], 1)
+		equal(reads, 36)
 	end)
 
 	test("recursive includes, comments, cycles and one asynchronous stat per path", function()
@@ -164,6 +259,11 @@ h.run(function()
 		assert(luasnip.jumpable(1), "Argument placeholders must remain jumpable")
 		luasnip.unlink_current()
 		equal(rawget(plain, "_snippet"), nil, "Expanding tex must not instantiate plaintex")
+		local tex_copy, plain_copy = tex:copy(), plain:copy()
+		equal(tex_copy.id, tex.id)
+		equal(plain_copy.id, plain.id)
+		assert(tex_copy.insert_nodes[1] ~= plain_copy.insert_nodes[1])
+		assert(plain:matches("rootmacro"))
 		vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "" })
 		vim.api.nvim_win_set_cursor(0, { 1, 0 })
 		luasnip.snip_expand(find_snippet("tex", "literal"):copy())
@@ -188,6 +288,7 @@ h.run(function()
 
 	test("BufWritePost updates changed definitions and retires old snippets", function()
 		local previous = find_snippet("tex", "rootmacro")
+		local previous_plain = find_snippet("plaintex", "rootmacro")
 		main_lines[1] = "\\newcommand{\\rootmacro}[3]{#1 + #2 + #3}"
 		h.write(main_path, main_lines)
 		local events = h.events
@@ -197,7 +298,8 @@ h.run(function()
 		end, 1))
 		equal(definitions()["\\rootmacro"], { 3, "{#1 + #2 + #3}" })
 		equal(registrations, 2)
-		assert(previous.invalidated)
+		assert(previous.invalidated and previous_plain.invalidated)
+		assert(not previous:matches("rootmacro") and not previous_plain:matches("rootmacro"))
 		assert(find_snippet("tex", "rootmacro") ~= previous)
 	end)
 

@@ -14,19 +14,26 @@ require("vscode-latex-snippets").setup({
 })
 ```
 
-Project file metadata and contents are read asynchronously, and files are parsed
-one at a time to keep Neovim responsive on slow filesystems such as WSL-mounted
-NTFS. Each path is checked at most once per scan. Unchanged files reuse cached
-definitions and includes without the per-file timer delay. Dynamic snippets are
-only replaced when their definitions change, and their nodes are built on first
-expansion. Switching projects cancels outstanding scans before restoring cached
-snippets. The `User VscodeLatexSnippetsReloaded` event is emitted when a project
+Project file metadata is checked asynchronously in batches of up to 16 paths.
+Files are read asynchronously and parsed one at a time in discovery order, so
+duplicate definitions keep the same precedence even when metadata requests
+finish out of order. Each path is checked at most once per scan. Unchanged
+files reuse cached definitions and includes. Files without potential definitions
+skip Tree-sitter, and files that also lack includes skip the parsing delay.
+Dynamic snippets are only replaced when their definitions change. Switching
+projects cancels outstanding scans before restoring cached snippets.
+The `User VscodeLatexSnippetsReloaded` event is emitted when a project
 scan finishes, including when the definitions are unchanged.
 
 `commands.json` and `environments.json` are always loaded. Package filters only
 apply to package and document-class snippets detected by VimTeX. Package
 snippets are registered only for the `tex` and `plaintex` filetypes, and the
 active package set is replaced when switching between VimTeX projects.
+
+The loader prepares triggers, descriptions and priorities for completion.
+LuaSnip initializes expansion options and nodes on demand. Each filetype gets
+its own registration and each expansion gets its own nodes. With LuaSnip's
+duplicate loader support, both filetypes reuse the same parsed template.
 
 ## Requirements
 
@@ -43,6 +50,8 @@ directory with LuaSnip and the Tree-sitter LaTeX parser installed:
 ```sh
 nvim --headless -u NONE -l tests/run.lua
 nvim --headless -u NONE -l tests/benchmark.lua
+nvim --headless -u NONE -l tests/benchmark_packages.lua
+VLS_ALL=1 nvim --headless -u NONE -l tests/benchmark_packages.lua
 ```
 
 The scripts use `stdpath("data") .. "/lazy/LuaSnip"` by default; set
@@ -51,3 +60,12 @@ The scripts use `stdpath("data") .. "/lazy/LuaSnip"` by default; set
 prose. It reports elapsed time, filesystem calls and dynamic snippet
 registrations. Set `VLS_MODULE` to a previous version of the plugin's Lua file
 to compare implementations against the same fixture.
+
+The package benchmark loads 16 packages and reports setup and loading time,
+Lua heap and resident memory growth, and median LuaSnip match times for
+`equation` and an unmatched trigger. It expands each package snippet once for
+`tex` and then for `plaintex`, and repeats a sample of 500 per filetype. The
+combined time sums package loading and initial expansions for both filetypes.
+`VLS_ALL=1` loads all package and class files and skips the expansion loop.
+This stress test can use several GiB on older versions. Neither benchmark
+includes a completion engine or menu rendering.

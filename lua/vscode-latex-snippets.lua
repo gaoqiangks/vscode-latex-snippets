@@ -4,6 +4,8 @@ local uv = vim.uv or vim.loop
 local luasnip = require("luasnip")
 local insert_node = luasnip.insert_node
 local text_node = luasnip.text_node
+local snippet_mod = require("luasnip.nodes.snippet")
+local has_duplicate, duplicate = pcall(require, "luasnip.nodes.duplicate")
 local snippet_proxy = require("luasnip.nodes.snippetProxy")
 local snippet_source = luasnip.snippet_source
 local events = require("luasnip.util.events")
@@ -120,7 +122,9 @@ local function strip_comments(source)
 end
 
 local function get_includes(source)
-	source = strip_comments(source)
+	if source:find("%", 1, true) then
+		source = strip_comments(source)
+	end
 	local includes = {}
 	for _, command in ipairs({ "input", "include", "subfile" }) do
 		for path in source:gmatch("\\" .. command .. "%s*{%s*([^}]-)%s*}") do
@@ -175,12 +179,6 @@ local function parse_commands(source)
 end
 
 local function get_newcommands(path, stat, generation, schedule_parse, callback)
-	if not stat or stat.type ~= "file" then
-		M.command_cache[path] = nil
-		callback({}, {})
-		return
-	end
-
 	local stamp = table.concat({ stat.size, stat.mtime.sec, stat.mtime.nsec }, ":")
 	local cached = M.command_cache[path]
 	if cached and cached.stamp == stamp then
@@ -196,12 +194,28 @@ local function get_newcommands(path, stat, generation, schedule_parse, callback)
 			callback({}, {})
 			return
 		end
-		schedule_parse(function()
-			local commands = parse_commands(source)
-			local includes = get_includes(source)
+		-- A chapter without definitions or includes needs neither Tree-sitter
+		-- nor a parsing time slot. Keep these checks broader than the grammar
+		-- (e.g. \renewcommand*, \DeclareRobustCommand and \DeclareMathOperator).
+		local may_define = source:find("command", 1, true)
+			or source:find("Command", 1, true)
+			or source:find("\\DeclareMathOperator", 1, true)
+		local may_include = source:find("\\input", 1, true)
+			or source:find("\\include", 1, true)
+			or source:find("\\import", 1, true)
+			or source:find("\\subfile", 1, true)
+			or source:find("\\subi", 1, true)
+		local function finish(commands, includes)
 			M.command_cache[path] = { stamp = stamp, commands = commands, includes = includes }
 			callback(commands, includes)
-		end)
+		end
+		if may_define or may_include then
+			schedule_parse(function()
+				finish(may_define and parse_commands(source) or {}, may_include and get_includes(source) or {})
+			end)
+		else
+			finish({}, {})
+		end
 	end)
 end
 
@@ -214,8 +228,60 @@ M.snippets_dir = get_snippets_dir()
 
 local snippet_filetypes = { "tex", "plaintex" }
 
-local function snippet_key(name, filetype)
-	return "vscode_latex_snippets_" .. name .. "_" .. filetype
+-- LuaSnip's loader duplicates registrations, keeping ids and invalidation
+-- independent while reusing the parsed snippet on expansion.
+local function register_snippets(key, snippets)
+	for index, filetype in ipairs(snippet_filetypes) do
+		local entries = snippets
+		if index > 1 then
+			entries = has_duplicate and vim.tbl_map(duplicate.duplicate_addable, snippets) or vim.deepcopy(snippets)
+		end
+		luasnip.add_snippets(filetype, entries, {
+			type = "snippets",
+			key = key .. filetype,
+		})
+	end
+end
+
+-- LuaSnip's proxy defers parsing, but still prepares highlighting options for
+-- every node type. Only the context is needed for completion and matching.
+local lazy_methods = {
+	matches = snippet_mod.Snippet.matches,
+	invalidate = snippet_mod.Snippet.invalidate,
+	retrieve_all = snippet_mod.Snippet.retrieve_all,
+	get_docstring = function(self)
+		return self.docstring
+	end,
+}
+local optional_fields = { priority = true, snippetType = true, filetype = true, _source = true, docTrig = true }
+local lazy_mt = {
+	__index = function(self, key)
+		if lazy_methods[key] or optional_fields[key] then
+			return lazy_methods[key]
+		end
+
+		-- Upgrade in place on first copy or access to expansion options.
+		-- Keep the registered id, source, context and original docstring.
+		local proxy = snippet_proxy(nil, self._body, rawget(self, "_opts"))
+		self._body, self._opts = nil, nil
+		for field, value in pairs(proxy) do
+			if rawget(self, field) == nil then
+				self[field] = value
+			end
+		end
+		setmetatable(self, getmetatable(proxy))
+		return self[key]
+	end,
+}
+
+local function lazy_snippet(context, body, opts)
+	if not snippet_mod.init_snippet_context then
+		return snippet_proxy(context, body, opts)
+	end
+	local entry = snippet_mod.init_snippet_context(context, opts or {})
+	entry.docstring = body
+	entry._body, entry._opts = body, opts
+	return setmetatable(entry, lazy_mt)
 end
 
 local function read_snippet_data(path)
@@ -265,6 +331,7 @@ end
 
 local function parse_snippet_data(data, path)
 	local snippets = {}
+	local source = snippet_source.from_location(path)
 	for name, parts in pairs(data) do
 		if type(parts) == "table" and parts.prefix and parts.body then
 			local prefixes = type(parts.prefix) == "table" and parts.prefix or { parts.prefix }
@@ -273,7 +340,7 @@ local function parse_snippet_data(data, path)
 			local config = parts.luasnip or {}
 			for _, prefix in ipairs(prefixes) do
 				if type(prefix) == "string" and type(body) == "string" then
-					local parsed_ok, snippet = pcall(snippet_proxy, {
+					local parsed_ok, snippet = pcall(lazy_snippet, {
 						trig = prefix,
 						name = name,
 						desc = parts.description or name,
@@ -285,7 +352,7 @@ local function parse_snippet_data(data, path)
 						return nil, ("snippet %s could not be parsed: %s"):format(name, snippet)
 					end
 					snippet.docstring = body
-					snippet._source = snippet_source.from_location(path)
+					snippet._source = source
 					snippets[#snippets + 1] = snippet
 				end
 			end
@@ -294,35 +361,17 @@ local function parse_snippet_data(data, path)
 	return snippets
 end
 
-local function unload_snippet_file(name)
-	for _, filetype in ipairs(snippet_filetypes) do
-		luasnip.add_snippets(filetype, {}, {
-			type = "snippets",
-			key = snippet_key(name, filetype),
-		})
-	end
-end
-
 local function load_snippet_file(name)
 	local path = M.snippets_dir .. "/" .. name .. ".json"
 	local data, err = read_snippet_data(path)
 	if not data then
-		unload_snippet_file(name)
 		return false, err
 	end
-	-- Snippet objects cannot be shared by two filetypes because LuaSnip assigns
-	-- each object an id while adding it. Parse once per target filetype instead.
-	for _, filetype in ipairs(snippet_filetypes) do
-		local snippets, parse_err = parse_snippet_data(data, path)
-		if not snippets then
-			unload_snippet_file(name)
-			return false, parse_err
-		end
-		luasnip.add_snippets(filetype, snippets, {
-			type = "snippets",
-			key = snippet_key(name, filetype),
-		})
+	local snippets, parse_err = parse_snippet_data(data, path)
+	if not snippets then
+		return false, parse_err
 	end
+	register_snippets("vscode_latex_snippets_" .. name .. "_", snippets)
 	return true
 end
 
@@ -366,7 +415,7 @@ local function load_package_snippets(vimtex)
 	local unloaded = false
 	for package in pairs(M.packages) do
 		if not wanted[package] then
-			unload_snippet_file(package)
+			register_snippets("vscode_latex_snippets_" .. package .. "_", {})
 			M.packages[package] = nil
 			unloaded = true
 		end
@@ -417,7 +466,7 @@ local function dynamic_snippet(definition)
 		body[#body + 1] = "{${" .. i .. "}}"
 	end
 	body[#body + 1] = "$0"
-	return snippet_proxy({ trig = trigger, desc = definition.implementation }, table.concat(body), {
+	return lazy_snippet({ trig = trigger, desc = definition.implementation }, table.concat(body), {
 		-- Construct nodes only on expansion; no LSP parsing or escaping needed.
 		parse_fn = function()
 			local nodes = { text_node("\\" .. trigger) }
@@ -438,17 +487,11 @@ local function generate_latex_cmds(definitions)
 	if unchanged then
 		return
 	end
-	for _, filetype in ipairs(snippet_filetypes) do
-		local snippets = {}
-		for _, definition in ipairs(definitions) do
-			snippets[#snippets + 1] = dynamic_snippet(definition)
-		end
-		-- Each filetype needs independent objects: LuaSnip mutates their ids.
-		luasnip.add_snippets(filetype, snippets, {
-			type = "snippets",
-			key = "dynamic_latex_defs_" .. filetype,
-		})
+	local snippets = {}
+	for _, definition in ipairs(definitions) do
+		snippets[#snippets + 1] = dynamic_snippet(definition)
 	end
+	register_snippets("dynamic_latex_defs_", snippets)
 end
 
 local function get_project(bufnr)
@@ -470,37 +513,40 @@ local function get_project(bufnr)
 	end
 	state = state or vimtex
 
-	local root = state.root or vim.fs.dirname(state.tex)
-	local files = { vim.fs.normalize(state.tex) }
-	local discover_sources = true
 	-- Reuse VimTeX's list only when another feature has already populated it.
 	-- Calling get_sources() here would synchronously parse the whole project.
-	if type(state.__sources) == "table" then
-		files = {}
-		discover_sources = false
-		for _, source in ipairs(state.__sources) do
-			files[#files + 1] = vim.fs.normalize(vim.fs.joinpath(root, source))
-		end
-	end
-
 	return {
 		key = vim.fs.normalize(state.tex),
-		files = files,
-		root = root,
-		discover_sources = discover_sources,
+		root = state.root or vim.fs.dirname(state.tex),
+		sources = type(state.__sources) == "table" and state.__sources or nil,
 		vimtex = vimtex,
 	}
 end
+
+local function include_path(base, include)
+	local path = include.path
+	if not path:match("%.[%w]+$") then
+		path = path .. ".tex"
+	end
+	return vim.fs.normalize(vim.fs.joinpath(base, include.directory or "", path))
+end
+
+local stat_batch_size = 16
 
 local function scan_project(project, generation)
 	local definitions = {}
 	local seen_definitions = {}
 	local seen_files = {}
-	local queued_files = {}
-	for _, path in ipairs(project.files) do
-		queued_files[path] = true
+	local queue = {}
+	if project.sources then
+		for _, source in ipairs(project.sources) do
+			queue[#queue + 1] = { path = vim.fs.normalize(vim.fs.joinpath(project.root, source)) }
+		end
+	else
+		queue[1] = { path = project.key }
 	end
-	local index = 1
+	local file_count = #queue
+	local index, batch_end = 1, 0
 	local stats = {}
 	local next_parse_at = 0
 
@@ -523,70 +569,69 @@ local function scan_project(project, generation)
 		end
 	end
 
-	local function stat_file(path, callback)
-		local finish = vim.schedule_wrap(function(stat)
-			if generation == M.scan_generation then
-				if not stat then
-					M.command_cache[path] = nil
-				end
-				callback(stat)
-			end
-		end)
-		if stats[path] ~= nil then
-			finish(stats[path] or nil)
+	local function enqueue_includes(parent, includes)
+		if project.sources or #includes == 0 then
 			return
 		end
-		uv.fs_stat(path, function(_, stat)
-			stats[path] = stat or false
-			finish(stat)
-		end)
-	end
-
-	local function enqueue_include(parent, include, done)
-		local path = include.path
-		if not path:match("%.[%w]+$") then
-			path = path .. ".tex"
-		end
-
 		local base = vim.fs.dirname(parent)
-		if include.directory and include.directory ~= "" then
-			base = vim.fs.joinpath(base, include.directory)
-		end
-		local candidate = vim.fs.normalize(vim.fs.joinpath(base, path))
-		local function enqueue(resolved, stat)
-			if stat and stat.type == "file" and not queued_files[resolved] then
-				queued_files[resolved] = true
-				project.files[#project.files + 1] = resolved
+		for _, include in ipairs(includes) do
+			if include.path ~= "" and not include.path:find("\\", 1, true) then
+				queue[#queue + 1] = { base = base, include = include }
 			end
-			done()
 		end
-		stat_file(candidate, function(stat)
-			if stat then
-				enqueue(candidate, stat)
-				return
-			end
-			local fallback = vim.fs.normalize(vim.fs.joinpath(project.root, include.directory or "", path))
-			stat_file(fallback, function(fallback_stat)
-				enqueue(fallback, fallback_stat)
-			end)
-		end)
 	end
 
-	local function enqueue_includes(parent, includes, done)
-		local include_index = 1
-		local function next_include()
-			-- Skip unsupported includes iteratively to avoid deep recursion.
-			while project.discover_sources and include_index <= #includes do
-				local include = includes[include_index]
-				include_index = include_index + 1
-				if include.path ~= "" and not include.path:find("\\", 1, true) then
-					enqueue_include(parent, include, next_include)
-					return
+	-- Only metadata requests run concurrently. Consume the resulting paths in
+	-- source order so the first definition wins regardless of completion order.
+	local function stat_batch(done)
+		local pending = 0
+		local finish = vim.schedule_wrap(function()
+			if generation == M.scan_generation then
+				done()
+			end
+		end)
+		for i = index, batch_end do
+			local item = queue[i]
+			local path = item.path or include_path(item.base, item.include)
+			item.path = path
+			if stats[path] == nil then
+				-- Reserve the path before dispatch to coalesce duplicates in this batch.
+				stats[path] = false
+				pending = pending + 1
+				uv.fs_stat(path, function(_, stat)
+					stats[path] = stat or false
+					if generation == M.scan_generation and (not stat or stat.type ~= "file") then
+						M.command_cache[path] = nil
+					end
+					pending = pending - 1
+					if pending == 0 then
+						finish()
+					end
+				end)
+			end
+		end
+		if pending == 0 then
+			finish()
+		end
+	end
+
+	local function prepare_batch(done)
+		batch_end = math.min(index + stat_batch_size - 1, #queue)
+		stat_batch(function()
+			local retry = false
+			for i = index, batch_end do
+				local item = queue[i]
+				if not stats[item.path] and item.include and item.base ~= project.root then
+					item.path = include_path(project.root, item.include)
+					retry = true
 				end
 			end
-			done()
-		end
-		next_include()
+			if retry then
+				stat_batch(done)
+			else
+				done()
+			end
+		end)
 	end
 
 	local function scan_next()
@@ -594,27 +639,33 @@ local function scan_project(project, generation)
 			return
 		end
 
-		while index <= #project.files do
-			local path = project.files[index]
+		while index <= batch_end do
+			local item = queue[index]
 			index = index + 1
-			if not seen_files[path] then
+			local path = item.path
+			local stat = stats[path]
+			if not seen_files[path] and stat and stat.type == "file" then
 				seen_files[path] = true
-				stat_file(path, function(stat)
-					get_newcommands(path, stat, generation, schedule_parse, function(commands, includes)
-						for _, command in ipairs(commands) do
-							local key = command.cmd .. ":" .. tostring(command.argc or 0)
-							if not seen_definitions[key] then
-								seen_definitions[key] = true
-								definitions[#definitions + 1] = command
-							end
+				if item.include then
+					file_count = file_count + 1
+				end
+				get_newcommands(path, stat, generation, schedule_parse, function(commands, includes)
+					for _, command in ipairs(commands) do
+						local key = command.cmd .. ":" .. tostring(command.argc or 0)
+						if not seen_definitions[key] then
+							seen_definitions[key] = true
+							definitions[#definitions + 1] = command
 						end
-						enqueue_includes(path, includes, function()
-							vim.schedule(scan_next)
-						end)
-					end)
+					end
+					enqueue_includes(path, includes)
+					vim.schedule(scan_next)
 				end)
 				return
 			end
+		end
+		if index <= #queue then
+			prepare_batch(scan_next)
+			return
 		end
 
 		M.project_states[project.key] = definitions
@@ -624,7 +675,7 @@ local function scan_project(project, generation)
 		vim.api.nvim_exec_autocmds("User", {
 			pattern = "VscodeLatexSnippetsReloaded",
 			modeline = false,
-			data = { project = project.key, files = #project.files },
+			data = { project = project.key, files = file_count },
 		})
 	end
 
