@@ -42,7 +42,7 @@ function Index.new(directory, read, enabled)
 		enabled = enabled,
 		files = {},
 		active = {},
-		commands = {},
+		order = {},
 		version = uv.hrtime(),
 	}, Index)
 end
@@ -68,12 +68,27 @@ function Index:file(package)
 	return file
 end
 
+-- Blink uses the provider's item order to break ties. Keep LuaSnip's
+-- registration order, including when a package or project is reloaded.
+local function unregister(order, group)
+	if group then
+		for i, entry in ipairs(order) do
+			if entry == group then
+				table.remove(order, i)
+				return
+			end
+		end
+	end
+end
+
 function Index:activate(package)
 	local file, err = self:file(package)
 	if not file then
 		return nil, err
 	end
 	if not file.buckets then
+		file.package = package
+		file.rank = (package == "commands" or package == "environments") and 3 or 2
 		file.buckets, file.autos = {}, {}
 		for name, parts in pairs(file.data) do
 			if type(parts) == "table" and parts.prefix and parts.body then
@@ -91,40 +106,42 @@ function Index:activate(package)
 			end
 		end
 	end
+	unregister(self.order, self.active[package])
 	self.active[package] = file
+	self.order[#self.order + 1] = file
 	self.version = self.version + 1
 	return file.autos
 end
 
 function Index:remove(package)
 	local file = self.active[package]
+	unregister(self.order, file)
 	self.active[package] = nil
 	self.version = self.version + 1
 	return file and next(file.autos) ~= nil
 end
 
 function Index:set_commands(definitions)
-	self.commands = {}
+	unregister(self.order, self.commands)
+	self.commands = { buckets = {}, rank = 1 }
 	self.version = self.version + 1
 	for i, definition in ipairs(definitions) do
-		add(self.commands, definition.cmd:gsub("^\\", ""), i)
+		add(self.commands.buckets, definition.cmd:gsub("^\\", ""), i)
+	end
+	if #definitions > 0 then
+		self.order[#self.order + 1] = self.commands
 	end
 end
 
 function Index:search(query, manual, emit)
 	query = query:lower()
 	local key = query:sub(1, 1)
-	local function search(buckets, package, rank)
-		for _, row in ipairs(buckets[key] or {}) do
+	for _, group in ipairs(self.order) do
+		for _, row in ipairs(group.buckets[key] or {}) do
 			if #query <= 1 or matches(row.lower, query) then
-				emit(row.trigger, package, row.name, row.priority, rank)
+				emit(row.trigger, group.package, row.name, row.priority, group.rank)
 			end
 		end
-	end
-	search(self.commands, nil, 1)
-	for package, file in pairs(self.active) do
-		local base = package == "commands" or package == "environments"
-		search(file.buckets, package, base and 3 or 2)
 	end
 	if manual and query ~= "" and self.catalog then
 		local remaining = 100

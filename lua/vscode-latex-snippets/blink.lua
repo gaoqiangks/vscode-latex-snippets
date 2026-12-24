@@ -32,7 +32,7 @@ function Source:get_completions(ctx, callback)
 				kind = vim.lsp.protocol.CompletionItemKind.Snippet,
 				insertText = trigger,
 				insertTextFormat = vim.lsp.protocol.InsertTextFormat.PlainText,
-				sortText = ("%d%d%08d%s"):format(exact and 0 or 1, rank, 1000000 - priority, trigger),
+				sortText = ("%08d|||%s"):format(1000000 - priority, trigger),
 				data = {
 					trigger = trigger,
 					package = package,

@@ -75,7 +75,10 @@ local function expand(item, before, query_start)
 end
 
 h.run(function()
-	local main = h.project("main", { "\\newcommand{\\customsum}[2]{#1 + #2}" }, { amsmath = true })
+	local main = h.project("main", {
+		"\\newcommand{\\customsum}[2]{#1 + #2}",
+		"\\newcommand{\\fra}{fraction}",
+	}, { amsmath = true })
 	local other = h.project("other", { "\\newcommand{\\othermacro}{other}" })
 	plugin.setup({ blink = true })
 	h.reload(main, true)
@@ -92,6 +95,23 @@ h.run(function()
 		assert(find(query("dfr"), "dfrac", "amsmath"))
 		assert(not find(query("approxeq"), "approxeq", "amssymb"))
 		assert(not plugin.blink_index.catalog)
+	end)
+
+	test("priority wins over package and exact matches, and ties keep registration order", function()
+		local align = query("align")
+		local base = assert(find(align, "align", "environments"))
+		local package = assert(find(align, "align", "amsmath"))
+		assert(base.sortText < package.sortText)
+		local fra = query("fra")
+		assert(find(fra, "frac", "commands").sortText < find(fra, "fra").sortText)
+
+		local packages = {}
+		for _, item in ipairs(query("begin")) do
+			if item.label == "begin" then
+				packages[#packages + 1] = item.data.package
+			end
+		end
+		assert(vim.deep_equal(packages, { "environments", "commands" }))
 	end)
 
 	test("resolve and expansion preserve literal docs, indentation and UTF-8 byte ranges", function()

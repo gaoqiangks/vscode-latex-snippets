@@ -80,6 +80,8 @@ visible. To force a manual search in that case, call
 Custom menu formatters can use `item.data.package` (absent for project
 commands), `priority`, `latex_exact` and `latex_rank`. Ranks 1 through 4 denote
 project commands, active packages, base snippets and unreferenced packages.
+The provider's `sortText` orders snippets by descending LuaSnip priority,
+then by trigger. The rank and exact-match fields are metadata only.
 
 Integrations that already know the exact package set can pass a name-keyed
 table as the third argument to `reload_snippets(bufnr, force, packages)`.
