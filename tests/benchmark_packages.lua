@@ -2,24 +2,7 @@ local h = dofile("tests/helpers.lua")
 local uv = vim.uv or vim.loop
 local luasnip = h.luasnip
 
-local packages = {
-	amsmath = true,
-	amssymb = true,
-	amsthm = true,
-	mathtools = true,
-	tikz = true,
-	graphicx = true,
-	hyperref = true,
-	xcolor = true,
-	booktabs = true,
-	geometry = true,
-	biblatex = true,
-	["unicode-math"] = true,
-	cleveref = true,
-	tcolorbox = true,
-	siunitx = true,
-	enumitem = true,
-}
+local packages = dofile("tests/packages.lua")
 
 local all_packages = vim.env.VLS_ALL == "1"
 if all_packages then

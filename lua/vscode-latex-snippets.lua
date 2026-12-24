@@ -284,8 +284,8 @@ local function lazy_snippet(context, body, opts)
 	return setmetatable(entry, lazy_mt)
 end
 
-local function read_snippet_data(path)
-	local stat = uv.fs_stat(path)
+local function read_snippet_data(path, stat)
+	stat = stat or uv.fs_stat(path)
 	if not stat or stat.type ~= "file" then
 		return nil, "file does not exist"
 	end
@@ -329,6 +329,21 @@ local function environment_body(body)
 	return contents .. body:sub(closing), relative_indent_opts
 end
 
+local function static_snippet(name, parts, prefix, body, source)
+	local config = parts.luasnip or {}
+	local snippet = lazy_snippet({
+		trig = prefix,
+		name = name,
+		desc = parts.description or name,
+		wordTrig = config.wordTrig,
+		priority = config.priority,
+		snippetType = config.autotrigger and "autosnippet" or "snippet",
+	}, environment_body(body))
+	snippet.docstring = body
+	snippet._source = source
+	return snippet
+end
+
 local function parse_snippet_data(data, path)
 	local snippets = {}
 	local source = snippet_source.from_location(path)
@@ -336,23 +351,12 @@ local function parse_snippet_data(data, path)
 		if type(parts) == "table" and parts.prefix and parts.body then
 			local prefixes = type(parts.prefix) == "table" and parts.prefix or { parts.prefix }
 			local body = type(parts.body) == "table" and table.concat(parts.body, "\n") or parts.body
-			local expansion_body, opts = environment_body(body)
-			local config = parts.luasnip or {}
 			for _, prefix in ipairs(prefixes) do
 				if type(prefix) == "string" and type(body) == "string" then
-					local parsed_ok, snippet = pcall(lazy_snippet, {
-						trig = prefix,
-						name = name,
-						desc = parts.description or name,
-						wordTrig = config.wordTrig,
-						priority = config.priority,
-						snippetType = config.autotrigger and "autosnippet" or "snippet",
-					}, expansion_body, opts)
+					local parsed_ok, snippet = pcall(static_snippet, name, parts, prefix, body, source)
 					if not parsed_ok then
 						return nil, ("snippet %s could not be parsed: %s"):format(name, snippet)
 					end
-					snippet.docstring = body
-					snippet._source = source
 					snippets[#snippets + 1] = snippet
 				end
 			end
@@ -363,16 +367,34 @@ end
 
 local function load_snippet_file(name)
 	local path = M.snippets_dir .. "/" .. name .. ".json"
-	local data, err = read_snippet_data(path)
+	local data, err
+	if M.blink_index then
+		-- Autosnippets still require LuaSnip's automatic trigger handling.
+		data, err = M.blink_index:activate(name)
+		if data and not next(data) then
+			return true
+		end
+	else
+		data, err = read_snippet_data(path)
+	end
 	if not data then
 		return false, err
 	end
 	local snippets, parse_err = parse_snippet_data(data, path)
 	if not snippets then
+		if M.blink_index then
+			M.blink_index:remove(name)
+		end
 		return false, parse_err
 	end
 	register_snippets("vscode_latex_snippets_" .. name .. "_", snippets)
 	return true
+end
+
+local function unload_snippet_file(name)
+	if not M.blink_index or M.blink_index:remove(name) then
+		register_snippets("vscode_latex_snippets_" .. name .. "_", {})
+	end
 end
 
 local function load_base_snippets()
@@ -397,17 +419,19 @@ local function matches_any(name, patterns)
 	return false
 end
 
-local function load_package_snippets(vimtex)
-	local packages = vim.tbl_keys(vimtex.packages or {})
+local function package_enabled(name)
+	return not matches_any(name, M.pkgs_excluded) and (#M.pkgs_included == 0 or matches_any(name, M.pkgs_included))
+end
+
+local function load_package_snippets(vimtex, package_override)
+	local packages = vim.tbl_keys(package_override or vimtex.packages or {})
 	if vimtex.documentclass and vimtex.documentclass ~= "" then
 		packages[#packages + 1] = "class-" .. vimtex.documentclass
 	end
 
 	local wanted = {}
 	for _, package in ipairs(packages) do
-		local enabled = not matches_any(package, M.pkgs_excluded)
-			and (#M.pkgs_included == 0 or matches_any(package, M.pkgs_included))
-		if enabled then
+		if package_enabled(package) then
 			wanted[package] = true
 		end
 	end
@@ -415,7 +439,7 @@ local function load_package_snippets(vimtex)
 	local unloaded = false
 	for package in pairs(M.packages) do
 		if not wanted[package] then
-			register_snippets("vscode_latex_snippets_" .. package .. "_", {})
+			unload_snippet_file(package)
 			M.packages[package] = nil
 			unloaded = true
 		end
@@ -456,17 +480,21 @@ local function same_definitions(left, right)
 	return true
 end
 
+local function dynamic_body(definition)
+	local body = { definition.cmd }
+	for i = 1, definition.argc or 0 do
+		body[#body + 1] = "{${" .. i .. "}}"
+	end
+	body[#body + 1] = "$0"
+	return table.concat(body)
+end
+
 local function dynamic_snippet(definition)
 	local trigger = definition.cmd:gsub("^\\", "")
 	if trigger == "" then
 		return nil
 	end
-	local body = { "\\" .. trigger }
-	for i = 1, definition.argc or 0 do
-		body[#body + 1] = "{${" .. i .. "}}"
-	end
-	body[#body + 1] = "$0"
-	return lazy_snippet({ trig = trigger, desc = definition.implementation }, table.concat(body), {
+	return lazy_snippet({ trig = trigger, desc = definition.implementation }, dynamic_body(definition), {
 		-- Construct nodes only on expansion; no LSP parsing or escaping needed.
 		parse_fn = function()
 			local nodes = { text_node("\\" .. trigger) }
@@ -481,10 +509,47 @@ local function dynamic_snippet(definition)
 	})
 end
 
+-- Blink copies completion items. Keep only stable keys in them and construct
+-- the LuaSnip object only when the user accepts a completion.
+function M.blink_entry(data, expand)
+	local index = M.blink_index
+	if not index then
+		return
+	end
+	if not data.package then
+		local definition = M.new_commands and M.new_commands[data.name]
+		if not definition or data.version ~= index.version then
+			return
+		end
+		if expand then
+			return dynamic_snippet(definition)
+		end
+		return dynamic_body(definition), definition.implementation
+	end
+	local file = index.active[data.package]
+	if not file and data.latex_rank == 4 and index.enabled(data.package) then
+		file = index:file(data.package)
+	end
+	local parts = file and file.data[data.name]
+	if not parts then
+		return
+	end
+	local body = type(parts.body) == "table" and table.concat(parts.body, "\n") or parts.body
+	if expand then
+		local source = snippet_source.from_location(M.snippets_dir .. "/" .. data.package .. ".json")
+		return static_snippet(data.name, parts, data.trigger, body, source)
+	end
+	return body, parts.description or data.name
+end
+
 local function generate_latex_cmds(definitions)
 	local unchanged = same_definitions(M.new_commands, definitions)
 	M.new_commands = definitions
 	if unchanged then
+		return
+	end
+	if M.blink_index then
+		M.blink_index:set_commands(definitions)
 		return
 	end
 	local snippets = {}
@@ -682,7 +747,7 @@ local function scan_project(project, generation)
 	scan_next()
 end
 
-function M.reload_snippets(bufnr, force)
+function M.reload_snippets(bufnr, force, package_override)
 	bufnr = bufnr or vim.api.nvim_get_current_buf()
 	load_base_snippets()
 	local project = get_project(bufnr)
@@ -690,7 +755,7 @@ function M.reload_snippets(bufnr, force)
 		return
 	end
 
-	load_package_snippets(project.vimtex)
+	load_package_snippets(project.vimtex, package_override)
 	if not M.dynamic_commands then
 		return
 	end
@@ -711,6 +776,11 @@ function M.reload_snippets(bufnr, force)
 		return
 	end
 
+	if M.blink_index and M.active_project_key and M.active_project_key ~= project.key then
+		-- Do not offer the previous project's commands while a new scan is running.
+		generate_latex_cmds({})
+		M.active_project_key = nil
+	end
 	M.scan_generation = M.scan_generation + 1
 	M.scanning_project_key = project.key
 	scan_project(project, M.scan_generation)
@@ -759,6 +829,21 @@ function M.setup(opts)
 	M.dynamic_commands = opts.dynamic_commands ~= false
 	M.debounce = opts.debounce or 100
 	M.scan_interval = opts.scan_interval or 1
+	if M.blink_index or opts.blink then
+		for _, loaded in ipairs({ M.base_snippets, M.packages }) do
+			for name in pairs(loaded) do
+				unload_snippet_file(name)
+			end
+		end
+		if not M.blink_index and M.new_commands then
+			register_snippets("dynamic_latex_defs_", {})
+		end
+		M.base_snippets, M.packages = {}, {}
+		M.blink_index = opts.blink
+				and require("vscode-latex-snippets.index").new(M.snippets_dir, read_snippet_data, package_enabled)
+			or nil
+		M.active_project_key, M.new_commands = nil, nil
+	end
 	if not M.dynamic_commands and M.new_commands then
 		generate_latex_cmds({})
 		M.active_project_key = nil

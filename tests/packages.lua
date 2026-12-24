@@ -1,0 +1,18 @@
+return {
+	amsmath = true,
+	amssymb = true,
+	amsthm = true,
+	mathtools = true,
+	tikz = true,
+	graphicx = true,
+	hyperref = true,
+	xcolor = true,
+	booktabs = true,
+	geometry = true,
+	biblatex = true,
+	["unicode-math"] = true,
+	cleveref = true,
+	tcolorbox = true,
+	siunitx = true,
+	enumitem = true,
+}
